@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const BRIDGE_VERSION = '0.2.0';
+export const BRIDGE_VERSION = '0.3.0';
 const BINDING_NAME = '__agyIdleCompactHost';
 const HUB_TITLE_RE = /(?:(?:^| - |\(\d+\) )Antigravity(?:\s*(?:\([^)]+\)|\[[^\]]+\]))?|(?:\s|^)(?:\((?:SSH|WSL):\s*[^)]+\)|\[(?:SSH|WSL):\s*[^\]]+\]))$/;
 const HUB_PATH_RE = /^\/(?:c\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}|powertools|customizations|automations)(?:\/|$)/;
@@ -119,7 +119,7 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
 
   let seq = 0;
   const pending = new Map();
-  let state = ${JSON.stringify(initialSnapshot)} || { enabled: true, idleMinutes: 20, thresholdPercent: 85, candidatesCount: 0 };
+  let state = ${JSON.stringify(initialSnapshot)} || { enabled: true, mode: 'auto', idleMinutes: 20, thresholdPercent: 85, candidatesCount: 0, lastAutoCompactAt: 0 };
   let busy = false;
   let syncTimer = null;
 
@@ -207,6 +207,10 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
       white-space: nowrap;
       flex-shrink: 0;
     }
+    .agy-icg-pop-badge[data-tone="ok"] {
+      background: color-mix(in srgb, var(--success, #22c55e) 18%, transparent);
+      color: var(--success, #22c55e);
+    }
     .agy-icg-pop-sub {
       font-size: 11px;
       line-height: 15px;
@@ -270,30 +274,45 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
     const subEl = row.querySelector('.agy-icg-pop-sub');
     const switchBtn = row.querySelector('.agy-icg-switch');
     const enabled = Boolean(state?.enabled);
+    const isAuto = (state?.mode || 'auto') === 'auto';
     const mins = Number(state?.idleMinutes) || 20;
     const pct = Number(state?.thresholdPercent) || 85;
     const count = Number(state?.candidatesCount) || 0;
+    const recentlyCompacted = Number(state?.lastAutoCompactAt) > 0 && (Date.now() - Number(state.lastAutoCompactAt)) < 30 * 60000;
 
     if (titleEl) {
-      titleEl.textContent = zh ? '闲置压缩提醒' : 'Idle compact guard';
+      titleEl.textContent = isAuto
+        ? (zh ? '闲置自动压缩' : 'Idle auto-compact')
+        : (zh ? '闲置压缩提醒' : 'Idle compact guard');
     }
     if (badgeEl) {
       if (enabled && count > 0) {
+        badgeEl.removeAttribute('data-tone');
         badgeEl.textContent = zh ? \`\${count} 待压缩\` : \`\${count} due\`;
         badgeEl.style.display = '';
+      } else if (enabled && isAuto && recentlyCompacted) {
+        badgeEl.setAttribute('data-tone', 'ok');
+        badgeEl.textContent = zh ? '已自动压缩' : 'Compacted';
+        badgeEl.style.display = '';
       } else {
+        badgeEl.removeAttribute('data-tone');
         badgeEl.textContent = '';
         badgeEl.style.display = 'none';
       }
     }
     if (subEl) {
+      const modeTag = isAuto
+        ? (zh ? '自动 /compact' : 'Auto /compact')
+        : (zh ? '仅提醒' : 'Remind only');
       subEl.textContent = enabled
-        ? (zh ? \`闲置 \${mins}m · ≥ \${pct}%\` : \`Idle \${mins}m · >= \${pct}%\`)
+        ? (zh ? \`闲置 \${mins}m · ≥ \${pct}% · \${modeTag}\` : \`Idle \${mins}m · >= \${pct}% · \${modeTag}\`)
         : (zh ? \`已关闭 · \${mins}m / \${pct}%\` : \`Paused · \${mins}m / \${pct}%\`);
     }
     if (switchBtn) {
       switchBtn.setAttribute('aria-checked', enabled ? 'true' : 'false');
-      switchBtn.setAttribute('aria-label', zh ? '开关闲置压缩提醒' : 'Toggle idle compact guard');
+      switchBtn.setAttribute('aria-label', isAuto
+        ? (zh ? '开关闲置自动压缩' : 'Toggle idle auto-compact')
+        : (zh ? '开关闲置压缩提醒' : 'Toggle idle compact guard'));
       switchBtn.disabled = busy;
     }
   }
@@ -436,6 +455,91 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
 })();`;
 }
 
+export function buildDispatchCompactExpression(conversationId, { allowDraft = false } = {}) {
+  return `(async () => {
+    const cid = ${JSON.stringify(conversationId)};
+    const allowDraft = ${allowDraft === true ? 'true' : 'false'};
+    const ad = globalThis.__agyNativeAdapter;
+    if (!ad) return { ok: false, reason: 'no-native-adapter' };
+
+    try {
+      const running = typeof ad.runningConversationIds === 'function' ? ad.runningConversationIds() : null;
+      if (running && (typeof running.has === 'function' ? running.has(cid) : (typeof running.includes === 'function' && running.includes(cid)))) {
+        return { ok: false, reason: 'conversation-running' };
+      }
+    } catch {}
+
+    if (ad.pendingEdit && ad.pendingEdit.cascadeId === cid) {
+      return { ok: false, reason: 'pending-edit' };
+    }
+
+    const comp = typeof ad.findComposer === 'function' ? ad.findComposer() : null;
+    if (!allowDraft && comp && typeof ad.readComposerDraft === 'function') {
+      try {
+        const compAnchor = comp.editor?.getRootElement?.() || comp.box?.getInputCardElement?.() || null;
+        const compCid = typeof ad.composerCascadeId === 'function' ? ad.composerCascadeId(compAnchor) : '';
+        if (compCid === cid) {
+          const draft = String(ad.readComposerDraft(comp.editor) || '').trim();
+          if (draft.length > 0) return { ok: false, reason: 'composer-has-draft' };
+        }
+      } catch {}
+    }
+
+    const anchors = [
+      comp?.editor?.getRootElement?.(),
+      document.querySelector('[data-testid="planner-response-text"]'),
+      document.querySelector('[contenteditable="true"]'),
+      document.body
+    ].filter(Boolean);
+
+    let chatCtx = null;
+    for (const el of anchors) {
+      try {
+        const provs = typeof ad.providers === 'function' ? ad.providers(el) : [];
+        const found = provs.find(p => typeof p?.value?.sendMessage === 'function')?.value;
+        if (found) {
+          chatCtx = found;
+          break;
+        }
+      } catch {}
+    }
+    if (!chatCtx || typeof chatCtx.sendMessage !== 'function') {
+      return { ok: false, reason: 'no-chat-context' };
+    }
+
+    const compactItem = {
+      chunk: {
+        case: 'item',
+        value: {
+          scopeItem: {
+            case: 'slashCommand',
+            value: {
+              info: { name: 'compact', type: 1 },
+              argumentValues: {}
+            }
+          }
+        }
+      }
+    };
+
+    const res = await chatCtx.sendMessage({
+      type: 1,
+      source: 'inlineCard',
+      cascadeId: cid,
+      items: [compactItem],
+      media: []
+    });
+
+    if (res && (res.status === 'failed' || res.status === 'empty' || res.error)) {
+      return {
+        ok: false,
+        reason: String(res.error?.message || res.error || res.status || 'send-failed')
+      };
+    }
+    return { ok: true, status: String(res?.status || 'sent') };
+  })()`;
+}
+
 export function startContextPopoverBridge({ getSnapshot, setEnabled, pollIntervalMs = 4000, env = process.env } = {}) {
   const portFile = getDevToolsPortFile(env);
   const clients = new Map();
@@ -574,6 +678,39 @@ export function startContextPopoverBridge({ getSnapshot, setEnabled, pollInterva
       for (const client of clients.values()) {
         client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
       }
+    },
+    async dispatchCompact(conversationId, { allowDraft = false } = {}) {
+      const cleanId = typeof conversationId === 'string' ? conversationId.trim() : '';
+      if (!cleanId) return { ok: false, reason: 'invalid-id' };
+      if (stopped || clients.size === 0) return { ok: false, reason: 'no-attached-window' };
+
+      const expr = buildDispatchCompactExpression(cleanId, { allowDraft });
+      let lastFailure = { ok: false, reason: 'no-chat-context' };
+      for (const client of clients.values()) {
+        try {
+          const evalRes = await client.send('Runtime.evaluate', {
+            expression: expr,
+            awaitPromise: true,
+            returnByValue: true
+          });
+          if (evalRes?.exceptionDetails) {
+            lastFailure = { ok: false, reason: evalRes.exceptionDetails.text || 'eval-exception' };
+            continue;
+          }
+          const val = evalRes?.result?.value;
+          if (val?.ok) return val;
+          if (val && typeof val === 'object') {
+            // Hard safety rejections should stop immediately rather than trying other windows.
+            if (val.reason === 'conversation-running' || val.reason === 'pending-edit' || val.reason === 'composer-has-draft') {
+              return val;
+            }
+            lastFailure = val;
+          }
+        } catch (err) {
+          lastFailure = { ok: false, reason: err?.message || 'cdp-error' };
+        }
+      }
+      return lastFailure;
     },
     getHealth() {
       return {

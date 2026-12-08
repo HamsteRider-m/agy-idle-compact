@@ -20,6 +20,9 @@ const INDEX_HTML_PATH = join(__dirname, 'index.html');
 const UPSTREAM_PR_URL = 'https://github.com/WhiteBr1ck/agy-powertools/pull/459';
 const PLUGIN_DIR_HINT = '~/.gemini/config/plugins/agy-idle-compact';
 const VALID_CONTEXT_LIMITS = Object.freeze([0, 256000, 500000, 1000000]);
+const VALID_MODES = Object.freeze(['auto', 'remind']);
+const AUTO_DISPATCH_COOLDOWN_MS = 15_000;
+const MAX_RECENT_COMPACTIONS = 8;
 
 const DATA_DIR =
   process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
@@ -30,6 +33,7 @@ const CONFIG_PATH = join(DATA_DIR, 'config.json');
 
 const DEFAULT_CONFIG = Object.freeze({
   enabled: true,
+  mode: 'auto',
   idleMinutes: 20,
   thresholdPercent: 85,
   contextLimit: 0,
@@ -39,6 +43,7 @@ const DEFAULT_CONFIG = Object.freeze({
 
 function normalizeConfig(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
+  const mode = VALID_MODES.includes(src.mode) ? src.mode : DEFAULT_CONFIG.mode;
   const idleMinutes = IDLE_COMPACT_MINUTES_OPTIONS.includes(Number(src.idleMinutes))
     ? Number(src.idleMinutes)
     : DEFAULT_CONFIG.idleMinutes;
@@ -50,6 +55,7 @@ function normalizeConfig(raw = {}) {
     : DEFAULT_CONFIG.contextLimit;
   return {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_CONFIG.enabled,
+    mode,
     idleMinutes,
     thresholdPercent,
     contextLimit,
@@ -97,9 +103,9 @@ function formatTokens(n) {
 }
 
 const notifiedKeys = new Set();
-function sendMacNotification(candidate) {
+function sendMacNotification(candidate, { kind = 'remind' } = {}) {
   if (process.platform !== 'darwin') return;
-  const key = `${candidate.conversationId}::${candidate.fingerprint}`;
+  const key = `${kind}::${candidate.conversationId}::${candidate.fingerprint || ''}`;
   if (notifiedKeys.has(key)) return;
   if (notifiedKeys.size >= 512) {
     const first = notifiedKeys.values().next().value;
@@ -109,7 +115,9 @@ function sendMacNotification(candidate) {
 
   const safeTitle = sanitizeIdleCompactTitle(candidate.title || candidate.conversationId) || candidate.conversationId;
   const mins = Math.max(1, Math.round(Number(candidate.idleMinutes) || 0));
-  const body = `Idle ${mins}m | ${formatTokens(candidate.usedTokens)} / ${formatTokens(candidate.effectiveMaxTokens)} (${candidate.effectivePercent}%) - run /compact`;
+  const body = kind === 'auto'
+    ? `Auto-compacted after ${mins}m idle (${formatTokens(candidate.usedTokens)} / ${formatTokens(candidate.effectiveMaxTokens)}, ${candidate.effectivePercent}%)`
+    : `Idle ${mins}m | ${formatTokens(candidate.usedTokens)} / ${formatTokens(candidate.effectiveMaxTokens)} (${candidate.effectivePercent}%) - run /compact`;
   execFile(
     'osascript',
     [
@@ -118,7 +126,7 @@ function sendMacNotification(candidate) {
       '-e', 'end run',
       '--',
       body,
-      'Idle Compact Guard',
+      kind === 'auto' ? 'Idle Auto-Compact' : 'Idle Compact Guard',
       safeTitle
     ],
     { timeout: 5000 },
@@ -145,6 +153,70 @@ function buildGuardSettings() {
 }
 
 let lastPollAt = 0;
+let lastAutoCompactAt = 0;
+let autoDispatchInFlight = false;
+const recentCompactions = [];
+
+function recordCompaction(entry) {
+  recentCompactions.unshift(entry);
+  if (recentCompactions.length > MAX_RECENT_COMPACTIONS) {
+    recentCompactions.length = MAX_RECENT_COMPACTIONS;
+  }
+}
+
+let popoverBridge = null;
+
+const autoDispatcher = {
+  canAutoCompact() {
+    return Boolean(
+      config.enabled &&
+      config.mode === 'auto' &&
+      popoverBridge?.getHealth()?.attachedCount > 0
+    );
+  },
+  async compactConversation(candidate) {
+    if (autoDispatchInFlight) return { ok: false, reason: 'dispatch-busy' };
+    const nowMs = Date.now();
+    if (lastAutoCompactAt > 0 && nowMs - lastAutoCompactAt < AUTO_DISPATCH_COOLDOWN_MS) {
+      return { ok: false, reason: 'cooldown' };
+    }
+    autoDispatchInFlight = true;
+    try {
+      const res = await popoverBridge.dispatchCompact(candidate.conversationId, { allowDraft: false });
+      if (res?.ok) {
+        lastAutoCompactAt = Date.now();
+        recordCompaction({
+          at: lastAutoCompactAt,
+          conversationId: candidate.conversationId,
+          title: sanitizeIdleCompactTitle(candidate.title || candidate.conversationId),
+          effectivePercent: candidate.effectivePercent,
+          idleMinutes: candidate.idleMinutes,
+          ok: true,
+          source: 'auto'
+        });
+        if (config.desktopNotify) {
+          sendMacNotification(candidate, { kind: 'auto' });
+        }
+        popoverBridge?.broadcast(popoverSnapshot());
+        return { ok: true };
+      }
+      recordCompaction({
+        at: Date.now(),
+        conversationId: candidate.conversationId,
+        title: sanitizeIdleCompactTitle(candidate.title || candidate.conversationId),
+        effectivePercent: candidate.effectivePercent,
+        idleMinutes: candidate.idleMinutes,
+        ok: false,
+        reason: res?.reason || 'dispatch-failed',
+        source: 'auto'
+      });
+      return { ok: false, reason: res?.reason || 'dispatch-failed' };
+    } finally {
+      autoDispatchInFlight = false;
+    }
+  }
+};
+
 const guard = createIdleCompactGuard({
   getSettings: buildGuardSettings,
   dataDir: DATA_DIR,
@@ -152,7 +224,8 @@ const guard = createIdleCompactGuard({
   appDataDir,
   parseSessionData,
   env: process.env,
-  pollIntervalMs: 30_000
+  pollIntervalMs: 30_000,
+  dispatcher: autoDispatcher
 });
 
 let lastBroadcastCount = -1;
@@ -165,7 +238,7 @@ function notifyNewCandidates() {
   }
   if (!config.enabled || !config.desktopNotify) return;
   for (const candidate of current) {
-    sendMacNotification(candidate);
+    sendMacNotification(candidate, { kind: 'remind' });
   }
 }
 
@@ -180,9 +253,11 @@ async function runPollNow() {
 function popoverSnapshot() {
   return {
     enabled: Boolean(config.enabled),
+    mode: config.mode,
     idleMinutes: config.idleMinutes,
     thresholdPercent: config.thresholdPercent,
-    candidatesCount: guard.getCandidates().length
+    candidatesCount: guard.getCandidates().length,
+    lastAutoCompactAt
   };
 }
 
@@ -194,7 +269,6 @@ async function applyConfigPatch(patch) {
   return statusPayload();
 }
 
-let popoverBridge = null;
 popoverBridge = startContextPopoverBridge({
   getSnapshot: popoverSnapshot,
   setEnabled: async (enabled) => {
@@ -235,8 +309,11 @@ function statusPayload() {
     running: guard.isRunning(),
     corruptState: guard.hasCorruptState(),
     lastPollAt,
+    lastAutoCompactAt,
     candidates: guard.getCandidates(),
+    recentCompactions: recentCompactions.slice(0, MAX_RECENT_COMPACTIONS),
     options: {
+      modes: VALID_MODES,
       minutes: IDLE_COMPACT_MINUTES_OPTIONS,
       thresholds: IDLE_COMPACT_THRESHOLD_OPTIONS,
       contextLimits: VALID_CONTEXT_LIMITS
@@ -269,6 +346,35 @@ app.api('/api/snooze', async (body = {}) => {
   const res = guard.snooze(body?.conversationId, body?.fingerprint, mins);
   popoverBridge.broadcast(popoverSnapshot());
   return { ...statusPayload(), actionOk: res?.ok !== false };
+});
+
+app.api('/api/compact-now', async (body = {}) => {
+  const cid = typeof body?.conversationId === 'string' ? body.conversationId.trim() : '';
+  const fp = typeof body?.fingerprint === 'string' ? body.fingerprint.trim() : '';
+  if (!cid) return { ...statusPayload(), actionOk: false, reason: 'invalid-id' };
+  const candidate = guard.getCandidates().find(item => item.conversationId === cid) || {
+    conversationId: cid,
+    title: body?.title || cid,
+    effectivePercent: Number(body?.effectivePercent) || 0,
+    idleMinutes: Number(body?.idleMinutes) || 0
+  };
+  const dispatched = await popoverBridge.dispatchCompact(cid, { allowDraft: false });
+  if (dispatched?.ok) {
+    lastAutoCompactAt = Date.now();
+    if (fp) guard.dismiss(cid, fp);
+    recordCompaction({
+      at: lastAutoCompactAt,
+      conversationId: cid,
+      title: sanitizeIdleCompactTitle(candidate.title || cid),
+      effectivePercent: candidate.effectivePercent,
+      idleMinutes: candidate.idleMinutes,
+      ok: true,
+      source: 'manual'
+    });
+    popoverBridge.broadcast(popoverSnapshot());
+    return { ...statusPayload(), actionOk: true };
+  }
+  return { ...statusPayload(), actionOk: false, reason: dispatched?.reason || 'dispatch-failed' };
 });
 
 async function shutdown() {

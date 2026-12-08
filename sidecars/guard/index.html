@@ -190,6 +190,10 @@
 
       <div class="grid">
         <label class="field">
+          执行模式
+          <select id="modeSelect"></select>
+        </label>
+        <label class="field">
           闲置时长
           <select id="minutesSelect"></select>
         </label>
@@ -210,6 +214,14 @@
         <span id="countPill" class="pill">0</span>
       </div>
       <div id="candList" class="list"></div>
+    </div>
+
+    <div class="card" id="recentCard" style="display:none">
+      <div class="row" style="margin-bottom:8px">
+        <div class="title">最近压缩记录</div>
+        <span id="recentPill" class="pill">0</span>
+      </div>
+      <div id="recentList" class="list"></div>
     </div>
 
     <div class="muted" style="padding:0 2px">
@@ -297,6 +309,10 @@
       $('notifyToggle').checked = Boolean(cfg.desktopNotify);
       $('existingToggle').checked = Boolean(cfg.includeExistingSessions);
 
+      const modeOpts = [
+        { value: 'auto', label: '自动压缩（后台静默发送 /compact）' },
+        { value: 'remind', label: '仅提醒（手动压缩）' }
+      ];
       const minsOpts = (data.options?.minutes || [5, 10, 15, 20, 30, 60]).map(m => ({ value: m, label: `${m} 分钟` }));
       const thOpts = (data.options?.thresholds || [30, 40, 50, 65, 75, 85]).map(t => ({ value: t, label: `${t}%` }));
       const limOpts = [
@@ -305,9 +321,37 @@
         { value: 500000, label: '500K' },
         { value: 1000000, label: '1M' }
       ];
+      populateSelect($('modeSelect'), modeOpts, cfg.mode || 'auto');
       populateSelect($('minutesSelect'), minsOpts, cfg.idleMinutes);
       populateSelect($('thresholdSelect'), thOpts, cfg.thresholdPercent);
       populateSelect($('limitSelect'), limOpts, cfg.contextLimit);
+
+      const recents = Array.isArray(data.recentCompactions) ? data.recentCompactions : [];
+      const recentCard = $('recentCard');
+      const recentList = $('recentList');
+      recentList.textContent = '';
+      if (recents.length > 0) {
+        recentCard.style.display = '';
+        $('recentPill').textContent = String(recents.length);
+        for (const item of recents) {
+          const el = document.createElement('div');
+          el.className = 'cand';
+          const t = document.createElement('div');
+          t.className = 'cand-title';
+          t.textContent = item.title || item.conversationId;
+          const m = document.createElement('div');
+          m.className = 'cand-meta';
+          const ts = item.at ? new Date(item.at).toLocaleTimeString() : '';
+          const tag = item.ok
+            ? (item.source === 'manual' ? '手动静默已发送 /compact' : '已自动发送 /compact')
+            : `跳过 (${item.reason || 'failed'})`;
+          m.textContent = `${ts} · ${tag}${item.effectivePercent ? ` · 触发前 ${item.effectivePercent}%` : ''}`;
+          el.append(t, m);
+          recentList.appendChild(el);
+        }
+      } else {
+        recentCard.style.display = 'none';
+      }
 
       $('countPill').textContent = String(cands.length);
       try {
@@ -364,8 +408,7 @@
 
         const openBtn = document.createElement('button');
         openBtn.type = 'button';
-        openBtn.className = 'primary';
-        openBtn.textContent = '跳转会话 & 复制 /compact';
+        openBtn.textContent = '跳转 & 复制 /compact';
         openBtn.addEventListener('click', async () => {
           const copied = await copyCompactText();
           try { window.sidecar?.ui?.toggleConversation?.(c.id); } catch {}
@@ -374,7 +417,29 @@
           showToast(copied ? '已跳转会话并复制 /compact，直接粘贴回车即可' : '已跳转会话，请在输入框输入 /compact');
         });
 
-        actions.append(dismissBtn, snoozeBtn, openBtn);
+        const compactNowBtn = document.createElement('button');
+        compactNowBtn.type = 'button';
+        compactNowBtn.className = 'primary';
+        compactNowBtn.textContent = '立即静默压缩';
+        compactNowBtn.disabled = !(bridgeInfo?.attachedCount > 0);
+        compactNowBtn.addEventListener('click', async () => {
+          compactNowBtn.disabled = true;
+          try {
+            const next = await callApi('/api/compact-now', {
+              conversationId: c.id,
+              fingerprint: c.fingerprint,
+              title: c.title,
+              effectivePercent: c.effectivePercent,
+              idleMinutes: c.idleMinutes
+            });
+            render(next);
+            showToast(next.actionOk ? '已在后台发送 /compact' : `未能自动压缩：${next.reason || '请手动压缩'}`);
+          } finally {
+            compactNowBtn.disabled = false;
+          }
+        });
+
+        actions.append(dismissBtn, snoozeBtn, openBtn, compactNowBtn);
         card.appendChild(actions);
         list.appendChild(card);
       }
@@ -389,6 +454,7 @@
     $('enabledToggle').addEventListener('change', e => void patchConfig({ enabled: e.target.checked }));
     $('notifyToggle').addEventListener('change', e => void patchConfig({ desktopNotify: e.target.checked }));
     $('existingToggle').addEventListener('change', e => void patchConfig({ includeExistingSessions: e.target.checked }));
+    $('modeSelect').addEventListener('change', e => void patchConfig({ mode: e.target.value }));
     $('minutesSelect').addEventListener('change', e => void patchConfig({ idleMinutes: Number(e.target.value) }));
     $('thresholdSelect').addEventListener('change', e => void patchConfig({ thresholdPercent: Number(e.target.value) }));
     $('limitSelect').addEventListener('change', e => void patchConfig({ contextLimit: Number(e.target.value) }));
