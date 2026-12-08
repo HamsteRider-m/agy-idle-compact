@@ -1,0 +1,9 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-idle-compact",
+  "displayName": "Idle Compact Guard",
+  "version": "0.1.0",
+  "description": "Standalone Antigravity sidecar plugin that watches idle, high-context conversations (20m / 85% default) and reminds you to run /compact. Zero modifications to agy-powertools.",
+  "repository": "https://github.com/HamsteRider-m/agy-idle-compact",
+  "logo": "assets/logo.svg"
+}
