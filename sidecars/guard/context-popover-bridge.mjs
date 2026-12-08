@@ -2,10 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const BRIDGE_VERSION = '0.3.0';
+export const BRIDGE_VERSION = '0.4.0';
 const BINDING_NAME = '__agyIdleCompactHost';
 const HUB_TITLE_RE = /(?:(?:^| - |\(\d+\) )Antigravity(?:\s*(?:\([^)]+\)|\[[^\]]+\]))?|(?:\s|^)(?:\((?:SSH|WSL):\s*[^)]+\)|\[(?:SSH|WSL):\s*[^\]]+\]))$/;
 const HUB_PATH_RE = /^\/(?:c\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}|powertools|customizations|automations)(?:\/|$)/;
+const MINUTES_OPTIONS = Object.freeze([5, 10, 15, 20, 30, 60]);
+const THRESHOLD_OPTIONS = Object.freeze([30, 40, 50, 65, 75, 85]);
 
 export function getDevToolsPortFile(env = process.env, platform = process.platform, homeDir = os.homedir()) {
   if (env.ANTIGRAVITY_CDP_PORT_FILE) return env.ANTIGRAVITY_CDP_PORT_FILE;
@@ -116,10 +118,12 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
   const STYLE_ID = 'agy-idle-compact-popover-style';
   const SLOT_ATTR = 'data-agy-idle-compact-popover-row';
   const POPUP_SELECTOR = '[data-testid="agy-context-popup"]';
+  const MINUTES_OPTS = ${JSON.stringify(MINUTES_OPTIONS)};
+  const THRESHOLD_OPTS = ${JSON.stringify(THRESHOLD_OPTIONS)};
 
   let seq = 0;
   const pending = new Map();
-  let state = ${JSON.stringify(initialSnapshot)} || { enabled: true, mode: 'auto', idleMinutes: 20, thresholdPercent: 85, candidatesCount: 0, lastAutoCompactAt: 0 };
+  let state = ${JSON.stringify(initialSnapshot)} || { enabled: true, idleMinutes: 20, thresholdPercent: 85, candidatesCount: 0, lastAutoCompactAt: 0 };
   let busy = false;
   let syncTimer = null;
 
@@ -161,11 +165,10 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
     document.head.appendChild(style);
   }
   style.textContent = \`
-    .agy-icg-pop-row {
+    .agy-icg-pop-box {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
+      flex-direction: column;
+      gap: 6px;
       margin-top: 6px;
       padding: 8px 8px 4px;
       border-top: 1px solid var(--border, rgba(127, 127, 127, 0.2));
@@ -173,24 +176,31 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
       color: var(--foreground);
       user-select: none;
     }
-    .agy-icg-pop-copy {
+    .agy-icg-pop-head {
       display: flex;
-      flex-direction: column;
-      gap: 1px;
-      min-width: 0;
-      flex: 1;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
     }
-    .agy-icg-pop-title-line {
+    .agy-icg-pop-left {
       display: flex;
       align-items: center;
       gap: 6px;
       min-width: 0;
+      flex: 1;
     }
     .agy-icg-pop-title {
       font-size: 12px;
       line-height: 16px;
       font-weight: 500;
       color: var(--secondary-foreground, var(--foreground));
+      white-space: nowrap;
+    }
+    .agy-icg-pop-hint {
+      font-size: 11px;
+      line-height: 15px;
+      color: var(--muted-foreground);
+      font-variant-numeric: tabular-nums;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -210,15 +220,6 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
     .agy-icg-pop-badge[data-tone="ok"] {
       background: color-mix(in srgb, var(--success, #22c55e) 18%, transparent);
       color: var(--success, #22c55e);
-    }
-    .agy-icg-pop-sub {
-      font-size: 11px;
-      line-height: 15px;
-      color: var(--muted-foreground);
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
     }
     .agy-icg-switch {
       position: relative;
@@ -258,6 +259,62 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
     .agy-icg-switch[aria-checked="true"] .agy-icg-switch-thumb {
       transform: translateX(14px);
     }
+    .agy-icg-controls {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .agy-icg-ctrl-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .agy-icg-ctrl-label {
+      width: 28px;
+      flex: none;
+      font-size: 11px;
+      line-height: 15px;
+      color: var(--muted-foreground);
+      white-space: nowrap;
+    }
+    .agy-icg-rail {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 2px;
+      flex: 1;
+      padding: 2px;
+      border-radius: 7px;
+      background: var(--secondary, color-mix(in srgb, var(--foreground) 7%, transparent));
+    }
+    .agy-icg-opt {
+      appearance: none;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--muted-foreground);
+      font: inherit;
+      font-size: 11px;
+      line-height: 18px;
+      padding: 1px 0;
+      text-align: center;
+      cursor: pointer;
+      font-variant-numeric: tabular-nums;
+      transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+      outline: none;
+    }
+    .agy-icg-opt:hover:not(:disabled) {
+      color: var(--foreground);
+    }
+    .agy-icg-opt[aria-checked="true"] {
+      background: var(--background, #ffffff);
+      color: var(--foreground);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+    }
+    .agy-icg-opt:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
   \`;
 
   function isChinesePopup(popup) {
@@ -267,30 +324,61 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
     return /^zh/i.test(document.documentElement.lang || navigator.language || '');
   }
 
-  function updateRowElement(row, popup) {
+  async function commitPatch(patch) {
+    if (busy) return;
+    const prev = { ...state };
+    busy = true;
+    state = { ...state, ...patch };
+    syncAllPopups();
+    try {
+      const res = await callHost('updateConfig', patch);
+      if (res && typeof res.enabled === 'boolean') {
+        state = res;
+      }
+    } catch {
+      state = prev;
+    } finally {
+      busy = false;
+      syncAllPopups();
+    }
+  }
+
+  function updateBoxElement(box, popup) {
     const zh = isChinesePopup(popup);
-    const titleEl = row.querySelector('.agy-icg-pop-title');
-    const badgeEl = row.querySelector('.agy-icg-pop-badge');
-    const subEl = row.querySelector('.agy-icg-pop-sub');
-    const switchBtn = row.querySelector('.agy-icg-switch');
+    const titleEl = box.querySelector('.agy-icg-pop-title');
+    const hintEl = box.querySelector('.agy-icg-pop-hint');
+    const badgeEl = box.querySelector('.agy-icg-pop-badge');
+    const switchBtn = box.querySelector('.agy-icg-switch');
+    const controlsEl = box.querySelector('.agy-icg-controls');
+    const minLabel = box.querySelector('[data-agy-icg-label="minutes"]');
+    const pctLabel = box.querySelector('[data-agy-icg-label="threshold"]');
+
     const enabled = Boolean(state?.enabled);
-    const isAuto = (state?.mode || 'auto') === 'auto';
     const mins = Number(state?.idleMinutes) || 20;
     const pct = Number(state?.thresholdPercent) || 85;
     const count = Number(state?.candidatesCount) || 0;
     const recentlyCompacted = Number(state?.lastAutoCompactAt) > 0 && (Date.now() - Number(state.lastAutoCompactAt)) < 30 * 60000;
 
-    if (titleEl) {
-      titleEl.textContent = isAuto
-        ? (zh ? '闲置自动压缩' : 'Idle auto-compact')
-        : (zh ? '闲置压缩提醒' : 'Idle compact guard');
+    if (titleEl) titleEl.textContent = zh ? '闲置自动压缩' : 'Auto compact';
+    if (minLabel) minLabel.textContent = zh ? '闲置' : 'Idle';
+    if (pctLabel) pctLabel.textContent = zh ? '阈值' : 'At';
+
+    if (hintEl) {
+      if (!enabled) {
+        hintEl.textContent = zh ? \`已关闭 · \${mins}m / \${pct}%\` : \`Off · \${mins}m / \${pct}%\`;
+        hintEl.style.display = '';
+      } else {
+        hintEl.textContent = '';
+        hintEl.style.display = 'none';
+      }
     }
+
     if (badgeEl) {
       if (enabled && count > 0) {
         badgeEl.removeAttribute('data-tone');
         badgeEl.textContent = zh ? \`\${count} 待压缩\` : \`\${count} due\`;
         badgeEl.style.display = '';
-      } else if (enabled && isAuto && recentlyCompacted) {
+      } else if (enabled && recentlyCompacted) {
         badgeEl.setAttribute('data-tone', 'ok');
         badgeEl.textContent = zh ? '已自动压缩' : 'Compacted';
         badgeEl.style.display = '';
@@ -300,48 +388,80 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
         badgeEl.style.display = 'none';
       }
     }
-    if (subEl) {
-      const modeTag = isAuto
-        ? (zh ? '自动 /compact' : 'Auto /compact')
-        : (zh ? '仅提醒' : 'Remind only');
-      subEl.textContent = enabled
-        ? (zh ? \`闲置 \${mins}m · ≥ \${pct}% · \${modeTag}\` : \`Idle \${mins}m · >= \${pct}% · \${modeTag}\`)
-        : (zh ? \`已关闭 · \${mins}m / \${pct}%\` : \`Paused · \${mins}m / \${pct}%\`);
-    }
+
     if (switchBtn) {
       switchBtn.setAttribute('aria-checked', enabled ? 'true' : 'false');
-      switchBtn.setAttribute('aria-label', isAuto
-        ? (zh ? '开关闲置自动压缩' : 'Toggle idle auto-compact')
-        : (zh ? '开关闲置压缩提醒' : 'Toggle idle compact guard'));
+      switchBtn.setAttribute('aria-label', zh ? '开关闲置自动压缩' : 'Toggle auto compact');
       switchBtn.disabled = busy;
     }
+
+    if (controlsEl) {
+      controlsEl.style.display = enabled ? 'flex' : 'none';
+    }
+
+    box.querySelectorAll('[data-agy-icg-min]').forEach((btn) => {
+      const val = Number(btn.getAttribute('data-agy-icg-min'));
+      btn.setAttribute('aria-checked', val === mins ? 'true' : 'false');
+      btn.disabled = busy;
+    });
+
+    box.querySelectorAll('[data-agy-icg-pct]').forEach((btn) => {
+      const val = Number(btn.getAttribute('data-agy-icg-pct'));
+      btn.setAttribute('aria-checked', val === pct ? 'true' : 'false');
+      btn.disabled = busy;
+    });
   }
 
-  function createRowElement(popup) {
-    const row = document.createElement('div');
-    row.className = 'agy-icg-pop-row';
-    row.setAttribute(SLOT_ATTR, '1');
-    row.setAttribute('data-testid', 'agy-idle-compact-popover-toggle');
+  function createRail(values, attrName, fmt, onPick) {
+    const rail = document.createElement('div');
+    rail.className = 'agy-icg-rail';
+    rail.setAttribute('role', 'radiogroup');
+    for (const v of values) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'agy-icg-opt';
+      btn.setAttribute('role', 'radio');
+      btn.setAttribute(attrName, String(v));
+      btn.textContent = fmt(v);
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void onPick(v);
+      });
+      rail.appendChild(btn);
+    }
+    return rail;
+  }
 
-    const copy = document.createElement('div');
-    copy.className = 'agy-icg-pop-copy';
+  function createBoxElement(popup) {
+    const box = document.createElement('div');
+    box.className = 'agy-icg-pop-box';
+    box.setAttribute(SLOT_ATTR, '1');
+    box.setAttribute('data-testid', 'agy-idle-compact-popover-toggle');
 
-    const titleLine = document.createElement('div');
-    titleLine.className = 'agy-icg-pop-title-line';
+    const stopBubble = (e) => {
+      e.stopPropagation();
+    };
+    box.addEventListener('pointerdown', stopBubble);
+    box.addEventListener('mousedown', stopBubble);
+
+    const head = document.createElement('div');
+    head.className = 'agy-icg-pop-head';
+
+    const left = document.createElement('div');
+    left.className = 'agy-icg-pop-left';
 
     const title = document.createElement('span');
     title.className = 'agy-icg-pop-title';
+
+    const hint = document.createElement('span');
+    hint.className = 'agy-icg-pop-hint';
 
     const badge = document.createElement('span');
     badge.className = 'agy-icg-pop-badge';
     badge.style.display = 'none';
 
-    titleLine.append(title, badge);
-
-    const sub = document.createElement('div');
-    sub.className = 'agy-icg-pop-sub';
-
-    copy.append(titleLine, sub);
+    left.append(title, hint, badge);
 
     const switchBtn = document.createElement('button');
     switchBtn.type = 'button';
@@ -354,48 +474,49 @@ export function buildContextPopoverInjectedScript(origin, initialSnapshot) {
     thumb.setAttribute('aria-hidden', 'true');
     switchBtn.appendChild(thumb);
 
-    const stopBubble = (e) => {
-      e.stopPropagation();
-    };
-    row.addEventListener('pointerdown', stopBubble);
-    row.addEventListener('mousedown', stopBubble);
-
-    switchBtn.addEventListener('click', async (e) => {
+    switchBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (busy) return;
-      const nextEnabled = !Boolean(state?.enabled);
-      busy = true;
-      state = { ...state, enabled: nextEnabled };
-      syncAllPopups();
-      try {
-        const res = await callHost('setEnabled', { enabled: nextEnabled });
-        if (res && typeof res.enabled === 'boolean') {
-          state = res;
-        }
-      } catch {
-        state = { ...state, enabled: !nextEnabled };
-      } finally {
-        busy = false;
-        syncAllPopups();
-      }
+      void commitPatch({ enabled: !Boolean(state?.enabled) });
     });
 
-    row.append(copy, switchBtn);
-    updateRowElement(row, popup);
-    return row;
+    head.append(left, switchBtn);
+
+    const controls = document.createElement('div');
+    controls.className = 'agy-icg-controls';
+
+    const minRow = document.createElement('div');
+    minRow.className = 'agy-icg-ctrl-row';
+    const minLabel = document.createElement('span');
+    minLabel.className = 'agy-icg-ctrl-label';
+    minLabel.setAttribute('data-agy-icg-label', 'minutes');
+    const minRail = createRail(MINUTES_OPTS, 'data-agy-icg-min', (m) => \`\${m}m\`, (m) => commitPatch({ idleMinutes: m }));
+    minRow.append(minLabel, minRail);
+
+    const pctRow = document.createElement('div');
+    pctRow.className = 'agy-icg-ctrl-row';
+    const pctLabel = document.createElement('span');
+    pctLabel.className = 'agy-icg-ctrl-label';
+    pctLabel.setAttribute('data-agy-icg-label', 'threshold');
+    const pctRail = createRail(THRESHOLD_OPTS, 'data-agy-icg-pct', (p) => \`\${p}%\`, (p) => commitPatch({ thresholdPercent: p }));
+    pctRow.append(pctLabel, pctRail);
+
+    controls.append(minRow, pctRow);
+    box.append(head, controls);
+    updateBoxElement(box, popup);
+    return box;
   }
 
   function syncAllPopups() {
     const popups = document.querySelectorAll(POPUP_SELECTOR);
     if (!popups.length) return;
     for (const popup of popups) {
-      let row = popup.querySelector(\`[\${SLOT_ATTR}="1"]\`);
-      if (!row) {
-        row = createRowElement(popup);
-        popup.appendChild(row);
+      let box = popup.querySelector(\`[\${SLOT_ATTR}="1"]\`);
+      if (!box) {
+        box = createBoxElement(popup);
+        popup.appendChild(box);
       } else {
-        updateRowElement(row, popup);
+        updateBoxElement(box, popup);
       }
     }
   }
@@ -540,7 +661,7 @@ export function buildDispatchCompactExpression(conversationId, { allowDraft = fa
   })()`;
 }
 
-export function startContextPopoverBridge({ getSnapshot, setEnabled, pollIntervalMs = 4000, env = process.env } = {}) {
+export function startContextPopoverBridge({ getSnapshot, updateConfig, pollIntervalMs = 4000, env = process.env } = {}) {
   const portFile = getDevToolsPortFile(env);
   const clients = new Map();
   let polling = false;
@@ -550,8 +671,16 @@ export function startContextPopoverBridge({ getSnapshot, setEnabled, pollInterva
     if (req.method === 'getState') {
       return getSnapshot();
     }
+    if (req.method === 'updateConfig') {
+      const patch = {};
+      if (typeof req.enabled === 'boolean') patch.enabled = req.enabled;
+      if (MINUTES_OPTIONS.includes(Number(req.idleMinutes))) patch.idleMinutes = Number(req.idleMinutes);
+      if (THRESHOLD_OPTIONS.includes(Number(req.thresholdPercent))) patch.thresholdPercent = Number(req.thresholdPercent);
+      if (Object.keys(patch).length === 0) throw new Error('Invalid config patch');
+      return await updateConfig(patch);
+    }
     if (req.method === 'setEnabled' && typeof req.enabled === 'boolean') {
-      return await setEnabled(req.enabled);
+      return await updateConfig({ enabled: req.enabled });
     }
     throw new Error('Unsupported method');
   }
@@ -700,7 +829,6 @@ export function startContextPopoverBridge({ getSnapshot, setEnabled, pollInterva
           const val = evalRes?.result?.value;
           if (val?.ok) return val;
           if (val && typeof val === 'object') {
-            // Hard safety rejections should stop immediately rather than trying other windows.
             if (val.reason === 'conversation-running' || val.reason === 'pending-edit' || val.reason === 'composer-has-draft') {
               return val;
             }

@@ -4,3 +4,5 @@ node_modules/
 *.tmp
 .env
 .env.*
+sidecars/guard/index.html
+

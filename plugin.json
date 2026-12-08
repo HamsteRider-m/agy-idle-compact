@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-idle-compact",
   "displayName": "Idle Compact Guard",
-  "version": "0.3.0",
-  "description": "Standalone Antigravity sidecar plugin that automatically compacts idle, high-context conversations (20m / 85% default) via silent background /compact dispatch, with a quick toggle inside the Context Window popover. Zero modifications to agy-powertools.",
+  "version": "0.4.0",
+  "description": "Zero-clutter Antigravity companion plugin that auto-compacts idle, high-context conversations (/compact) with all controls right inside the Context Window popover.",
   "repository": "https://github.com/HamsteRider-m/agy-idle-compact",
   "logo": "assets/logo.svg"
 }

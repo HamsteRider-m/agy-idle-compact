@@ -8,19 +8,9 @@
   },
   "restart_policy": "always",
   "display_name": "Idle Compact",
-  "description": "Standalone idle high-context compact reminder sidecar for Antigravity.",
-  "has_web_ui": true,
+  "description": "Headless background auto-compaction daemon; configure directly inside the Context Window popover.",
+  "has_web_ui": false,
   "agent_permissions": {
     "allows_user_interactions": false
-  },
-  "ui_config": {
-    "display_name": "Idle Compact",
-    "views": [
-      {
-        "path": "/",
-        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        "title": "Idle Compact"
-      }
-    ]
   }
 }
