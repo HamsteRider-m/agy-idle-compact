@@ -9,6 +9,7 @@ import {
   IDLE_COMPACT_THRESHOLD_OPTIONS,
   sanitizeIdleCompactTitle
 } from '../../lib/idle-compact-guard.mjs';
+import { startContextPopoverBridge } from './context-popover-bridge.mjs';
 import { atomicWriteJson } from '../../../agy-powertools/lib/atomic-fs.mjs';
 import { resolveConversationServiceConfig } from '../../../agy-powertools/lib/conversation-title-translator.mjs';
 import { installationPaths } from '../../../agy-powertools/lib/lifecycle.mjs';
@@ -154,10 +155,15 @@ const guard = createIdleCompactGuard({
   pollIntervalMs: 30_000
 });
 
+let lastBroadcastCount = -1;
 // Check newly surfaced candidates and fire a single macOS notification per turn fingerprint.
 function notifyNewCandidates() {
-  if (!config.enabled || !config.desktopNotify) return;
   const current = guard.getCandidates();
+  if (current.length !== lastBroadcastCount) {
+    lastBroadcastCount = current.length;
+    popoverBridge?.broadcast(popoverSnapshot());
+  }
+  if (!config.enabled || !config.desktopNotify) return;
   for (const candidate of current) {
     sendMacNotification(candidate);
   }
@@ -167,8 +173,35 @@ async function runPollNow() {
   const res = await guard.pollOnce();
   lastPollAt = Date.now();
   notifyNewCandidates();
+  popoverBridge?.broadcast(popoverSnapshot());
   return res;
 }
+
+function popoverSnapshot() {
+  return {
+    enabled: Boolean(config.enabled),
+    idleMinutes: config.idleMinutes,
+    thresholdPercent: config.thresholdPercent,
+    candidatesCount: guard.getCandidates().length
+  };
+}
+
+async function applyConfigPatch(patch) {
+  config = saveConfig({ ...config, ...(patch && typeof patch === 'object' ? patch : {}) });
+  guard.sync();
+  if (config.enabled) await runPollNow();
+  popoverBridge?.broadcast(popoverSnapshot());
+  return statusPayload();
+}
+
+let popoverBridge = null;
+popoverBridge = startContextPopoverBridge({
+  getSnapshot: popoverSnapshot,
+  setEnabled: async (enabled) => {
+    await applyConfigPatch({ enabled: Boolean(enabled) });
+    return popoverSnapshot();
+  }
+});
 
 const notifyCheckTimer = setInterval(() => {
   notifyNewCandidates();
@@ -210,7 +243,8 @@ function statusPayload() {
     },
     meta: {
       upstreamPrUrl: UPSTREAM_PR_URL,
-      pluginDir: PLUGIN_DIR_HINT
+      pluginDir: PLUGIN_DIR_HINT,
+      popoverBridge: popoverBridge ? popoverBridge.getHealth() : { portFound: false, attachedCount: 0 }
     }
   };
 }
@@ -222,34 +256,30 @@ app.api('/api/poll', async () => {
   return statusPayload();
 });
 
-app.api('/api/config', async (body = {}) => {
-  config = saveConfig({ ...config, ...(body && typeof body === 'object' ? body : {}) });
-  guard.sync();
-  if (config.enabled) await runPollNow();
-  return statusPayload();
-});
+app.api('/api/config', async (body = {}) => applyConfigPatch(body));
 
 app.api('/api/dismiss', async (body = {}) => {
   const res = guard.dismiss(body?.conversationId, body?.fingerprint);
+  popoverBridge.broadcast(popoverSnapshot());
   return { ...statusPayload(), actionOk: res?.ok !== false };
 });
 
 app.api('/api/snooze', async (body = {}) => {
   const mins = Number(body?.minutes) || config.idleMinutes || 20;
   const res = guard.snooze(body?.conversationId, body?.fingerprint, mins);
+  popoverBridge.broadcast(popoverSnapshot());
   return { ...statusPayload(), actionOk: res?.ok !== false };
 });
 
-process.on('SIGTERM', () => {
+async function shutdown() {
   clearInterval(notifyCheckTimer);
   guard.stop();
+  try { await popoverBridge.stop(); } catch {}
   process.exit(0);
-});
-process.on('SIGINT', () => {
-  clearInterval(notifyCheckTimer);
-  guard.stop();
-  process.exit(0);
-});
+}
+
+process.on('SIGTERM', () => { void shutdown(); });
+process.on('SIGINT', () => { void shutdown(); });
 
 guard.sync();
 void runPollNow().catch(() => {});

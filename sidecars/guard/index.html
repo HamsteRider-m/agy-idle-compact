@@ -283,11 +283,15 @@
       const pollText = data.lastPollAt
         ? `上次巡检 ${new Date(data.lastPollAt).toLocaleTimeString()}`
         : '等待首次巡检';
+      const bridgeInfo = data.meta?.popoverBridge;
+      const bridgeText = bridgeInfo?.attachedCount > 0
+        ? ` · 上下文弹窗开关已挂载 (${bridgeInfo.attachedCount})`
+        : '';
       $('statusSub').textContent = !cfg.enabled
-        ? '监控已暂停'
+        ? `监控已暂停${bridgeText}`
         : (!data.serviceConnected
-            ? '暂未检测到本地 Antigravity 会话服务环境变量'
-            : `每 30 秒低频巡检 + 文件监听 · ${pollText}`);
+            ? `暂未检测到本地 Antigravity 会话服务环境变量${bridgeText}`
+            : `每 30 秒低频巡检 + 文件监听 · ${pollText}${bridgeText}`);
 
       $('enabledToggle').checked = Boolean(cfg.enabled);
       $('notifyToggle').checked = Boolean(cfg.desktopNotify);
